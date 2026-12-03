@@ -11,6 +11,16 @@ else
 	exit 255
 fi
 
+# apply local patches (idempotent: skip ones already applied)
+for patch in "$DIR"/patches/ffmpeg/*.patch; do
+	[ -f "$patch" ] || continue
+	if git apply --reverse --check "$patch" 2>/dev/null; then
+		echo "Already applied: ${patch##*/}"
+	else
+		git apply "$patch"
+	fi
+done
+
 mkdir -p _build$ndk_suffix
 cd _build$ndk_suffix
 

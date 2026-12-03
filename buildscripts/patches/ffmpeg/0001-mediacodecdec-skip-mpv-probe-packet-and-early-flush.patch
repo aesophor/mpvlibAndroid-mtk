@@ -1,0 +1,75 @@
+From: mpvium <noreply@localhost>
+Subject: [PATCH] avcodec/mediacodecdec: ignore probe packet and empty flush
+
+mpv (demux_mkv + vd_lavc) feeds the first H.264 packet of an MKV file,
+without timestamps, right after opening the decoder and then calls
+avcodec_flush_buffers(). With c2.mtk.avc.decoder that flush lands while
+the component still processes the codec config, so the output delay
+update (12 -> 25 for streams with 16 reference frames) is lost. The
+framework keeps feeding at most 20 frames, the decoder needs 25 before
+it outputs anything, and dequeueOutputBuffer blocks forever.
+
+Drop an untimestamped packet sent before any other input, and skip the
+codec flush when nothing has been queued.
+
+---
+diff --git a/libavcodec/mediacodecdec_common.c b/libavcodec/mediacodecdec_common.c
+index 4fe8998..b8ae0fb 100644
+--- a/libavcodec/mediacodecdec_common.c
++++ b/libavcodec/mediacodecdec_common.c
+@@ -732,6 +732,16 @@ static int mediacodec_dec_flush_codec(AVCodecContext *avctx, MediaCodecDecContex
+     FFAMediaCodec *codec = s->codec;
+     int status;
+ 
++    if (!s->input_count && !s->draining) {
++        /* Nothing but codec config has been queued: flushing now can make
++         * some Codec2 components drop the pending CSD work together with
++         * the output delay update that comes with it. */
++        av_log(avctx, AV_LOG_WARNING, "Skipping flush: no input queued yet\n");
++        s->flushing = 0;
++        return 0;
++    }
++    s->input_count = 0;
++
+     s->output_buffer_count = 0;
+ 
+     s->draining = 0;
+@@ -931,6 +941,18 @@ int ff_mediacodec_dec_send(AVCodecContext *avctx, MediaCodecDecContext *s,
+         return AVERROR_EOF;
+     }
+ 
++    if (pkt->size > 0 && !s->input_count &&
++        pkt->pts == AV_NOPTS_VALUE && pkt->dts == AV_NOPTS_VALUE) {
++        /* An untimestamped packet sent before anything else is a probe
++         * (mpv feeds the first H.264 packet of an MKV file to read the x264
++         * version, then flushes). Queueing it and flushing while the codec
++         * still processes the config data makes some Codec2 components
++         * (c2.mtk.avc.decoder) lose their output delay update and stall on
++         * streams with 16 reference frames. Do not hand it to the codec. */
++        av_log(avctx, AV_LOG_WARNING, "Dropping untimed probe packet\n");
++        return pkt->size;
++    }
++
+     while (offset < pkt->size || (need_draining && !s->draining)) {
+         ssize_t index = s->current_input_buffer;
+         if (index < 0) {
+@@ -989,6 +1011,7 @@ int ff_mediacodec_dec_send(AVCodecContext *avctx, MediaCodecDecContext *s,
+             av_log(avctx, AV_LOG_ERROR, "Failed to queue input buffer (status = %d)\n", status);
+             return AVERROR_EXTERNAL;
+         }
++        s->input_count++;
+ 
+         av_log(avctx, AV_LOG_TRACE,
+                "Queued input buffer %zd size=%zd ts=%"PRIi64"\n", index, size, pts);
+diff --git a/libavcodec/mediacodecdec_common.h b/libavcodec/mediacodecdec_common.h
+index 15a3539..c2ebfbe 100644
+--- a/libavcodec/mediacodecdec_common.h
++++ b/libavcodec/mediacodecdec_common.h
+@@ -70,6 +70,7 @@ typedef struct MediaCodecDecContext {
+     int display_height;
+ 
+     uint64_t output_buffer_count;
++    uint64_t input_count;
+     ssize_t current_input_buffer;
+ 
+     bool delay_flush;
